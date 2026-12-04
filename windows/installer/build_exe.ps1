@@ -45,6 +45,26 @@ if (-not $iscc) {
 }
 
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+# choco 版 Inno Setup 在 CI 上不定带中文语言文件；缺失时从仓库内置副本
+# 复制到同一个相对位置，installer.iss 的 compiler: 路径才能解析。
+$islSrc = Join-Path $PSScriptRoot "ChineseSimplified.isl"
+if (Test-Path $islSrc) {
+    $isccDir = Split-Path $iscc -Parent
+    foreach ($langDir in @(
+            (Join-Path $isccDir "Languages"),
+            (Join-Path $isccDir "Languages\Unofficial"))) {
+        $islDst = Join-Path $langDir "ChineseSimplified.isl"
+        if (-not (Test-Path $islDst)) {
+            New-Item -ItemType Directory -Force -Path $langDir | Out-Null
+            Copy-Item $islSrc $islDst -Force
+            Write-Host "==> 已安装中文语言文件: $islDst"
+        }
+    }
+} else {
+    Write-Warning "未找到内置的 ChineseSimplified.isl，installer.iss 将回退到仓库内路径"
+}
+
 Write-Host "==> iscc (version $version)"
 & $iscc "/DMyAppVersion=$version" "/DSourceDir=$release" (Join-Path $PSScriptRoot "installer.iss")
 if ($LASTEXITCODE -ne 0) { throw "inno setup build failed" }
