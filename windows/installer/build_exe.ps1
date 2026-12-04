@@ -48,6 +48,8 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 # choco 版 Inno Setup 在 CI 上不定带中文语言文件；缺失时从仓库内置副本
 # 复制到同一个相对位置，installer.iss 的 compiler: 路径才能解析。
+# 注意：复制失败（例如 x86 目录无写权限）不能让安装包构建中断，
+# 因为 installer.iss 里还配置了仓库内路径作为回退。
 $islSrc = Join-Path $PSScriptRoot "ChineseSimplified.isl"
 if (Test-Path $islSrc) {
     $isccDir = Split-Path $iscc -Parent
@@ -55,10 +57,13 @@ if (Test-Path $islSrc) {
             (Join-Path $isccDir "Languages"),
             (Join-Path $isccDir "Languages\Unofficial"))) {
         $islDst = Join-Path $langDir "ChineseSimplified.isl"
-        if (-not (Test-Path $islDst)) {
+        if (Test-Path $islDst) { continue }
+        try {
             New-Item -ItemType Directory -Force -Path $langDir | Out-Null
             Copy-Item $islSrc $islDst -Force
             Write-Host "==> 已安装中文语言文件: $islDst"
+        } catch {
+            Write-Warning "无法写入 $islDst，改用仓库内语言文件回退: $($_.Exception.Message)"
         }
     }
 } else {

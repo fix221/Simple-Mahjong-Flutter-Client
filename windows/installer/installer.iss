@@ -32,6 +32,8 @@ UninstallDisplayIcon={app}\mahjong_client.exe
 CloseApplications=yes
 
 [Languages]
+; 优先使用 Inno Setup 自带的中文语言文件；CI 上的 choco 精简版没有这个文件，
+; 此时回退到仓库内置的副本（build_exe.ps1 也会尝试复制到 Inno 目录）。
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl,{#SourcePath}\ChineseSimplified.isl"
 
 [Tasks]
