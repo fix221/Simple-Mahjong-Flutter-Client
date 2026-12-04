@@ -101,12 +101,50 @@ class RoomInfo {
       );
 }
 
+class RoomPlayer {
+  final String id;
+  final String name;
+  final bool online;
+  final int gold;
+  final bool isBot;
+  final int botLevel;
+
+  const RoomPlayer({
+    required this.id,
+    required this.name,
+    required this.online,
+    required this.gold,
+    required this.isBot,
+    required this.botLevel,
+  });
+
+  factory RoomPlayer.fromJson(Map<String, dynamic> j) => RoomPlayer(
+        id: '${j['id'] ?? ''}',
+        name: '${j['name'] ?? ''}',
+        online: j['online'] != false,
+        gold: Tile.asInt(j['gold']),
+        isBot: j['is_bot'] == true,
+        botLevel: Tile.asInt(j['bot_level']),
+      );
+
+  String get levelName {
+    switch (botLevel) {
+      case 0:
+        return '简单';
+      case 1:
+        return '普通';
+      default:
+        return '困难';
+    }
+  }
+}
+
 class RoomState {
   final String id;
   final String rule;
   final String owner;
   final bool inGame;
-  final List<Map<String, String>> players;
+  final List<RoomPlayer> players;
 
   RoomState({
     required this.id,
@@ -118,14 +156,11 @@ class RoomState {
 
   factory RoomState.fromJson(Map<String, dynamic> j) {
     final raw = j['players'];
-    final players = <Map<String, String>>[];
+    final players = <RoomPlayer>[];
     if (raw is List) {
       for (final p in raw) {
         if (p is Map) {
-          players.add({
-            'id': '${p['id'] ?? ''}',
-            'name': '${p['name'] ?? ''}',
-          });
+          players.add(RoomPlayer.fromJson(Map<String, dynamic>.from(p)));
         }
       }
     }

@@ -562,7 +562,7 @@ class Table3D extends StatelessWidget {
       final byVcol = ((w * 0.33 - 16) / 3) - 5;
       final byVrow = ((h * 0.72 - 16) / 6) / 1.35 - 5;
       final tile =
-          math.min(byH, math.min(byVcol, byVrow)).clamp(6.0, 22.0).toDouble();
+          math.min(byH, math.min(byVcol, byVrow)).clamp(5.0, 22.0).toDouble();
       return Stack(
         children: [
           // 对家（上）

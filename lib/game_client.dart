@@ -1196,7 +1196,10 @@ class GameClient extends ChangeNotifier {
   }
 
   void listRooms() => send('list_rooms');
-  void createRoom(String rule) => send('create_room', {'rule': rule});
+  void createRoom(String rule, {int bots = 0, int botLevel = 1}) =>
+      send('create_room', {'rule': rule, 'bots': bots, 'bot_level': botLevel});
+  void addBot([int level = 1]) => send('add_bot', {'level': level});
+  void removeBot(String id) => send('remove_bot', {'id': id});
   void joinRoom(String id) => send('join_room', {'room_id': id.toUpperCase()});
 
   void leaveRoom() {

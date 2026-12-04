@@ -100,6 +100,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final roomCtrl = TextEditingController();
   bool _registerMode = false;
   int _offlineDiff = BotLevel.hard;
+  String _onlineRule = MahjongRule.tuidaohu;
+  int _onlineBots = 1;
+  int _onlineBotLevel = BotLevel.normal;
+  int _roomBotLevel = BotLevel.normal;
   bool _lastNotifiedMyTurn = false;
 
   @override
@@ -203,7 +207,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// 旧实现写死 `loggedIn ? username : ...`，而单机模式 loggedIn=true、username=''，
   /// 标题会渲染成「 · 10000币 · OFFLINE」；这里统一取「谁 · 多少币 · 身份」。
   String get _titleText {
-    if (!client.connected) return _landscape ? '麻将' : '麻将 · 推倒胡/川麻';
+    if (!client.connected) {
+      return _landscape ? '麻将' : '麻将 · 推倒胡/川麻/捉鸡/广东';
+    }
     final who = client.username.isNotEmpty
         ? client.username
         : (client.playerName.trim().isEmpty ? '游客' : client.playerName);
@@ -578,7 +584,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 return Card(
                   child: ListTile(
                     dense: _landscape,
-                    title: Text('[${r.id}] ${r.rule}'),
+                    title: Text(
+                        '[${r.id}] ${MahjongRule.displayName(r.rule)}'),
                     subtitle:
                         Text('${r.count}/4 ${r.inGame ? "对局中" : "等待"}'),
                     trailing: r.inGame || r.count >= 4
@@ -603,13 +610,66 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           runSpacing: 8,
           children: [
             FilledButton(onPressed: client.listRooms, child: const Text('刷新房间')),
-            FilledButton.tonal(
-              onPressed: () => client.createRoom('tuidaohu'),
-              child: const Text('创建推倒胡'),
+          ],
+        ),
+        const SizedBox(height: 10),
+        const Text('在线创建房间',
+            style: TextStyle(fontSize: 13, color: Colors.white70)),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final r in const [
+              MahjongRule.tuidaohu,
+              MahjongRule.sichuan,
+              MahjongRule.guiyang,
+              MahjongRule.guangdong,
+            ])
+              ChoiceChip(
+                label: Text(MahjongRule.shortName(r)),
+                selected: _onlineRule == r,
+                onSelected: (_) => setState(() => _onlineRule = r),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            const Text('机器人', style: TextStyle(fontSize: 13)),
+            DropdownButton<int>(
+              value: _onlineBots,
+              isDense: true,
+              items: const [
+                DropdownMenuItem(value: 0, child: Text('0')),
+                DropdownMenuItem(value: 1, child: Text('1')),
+                DropdownMenuItem(value: 2, child: Text('2')),
+                DropdownMenuItem(value: 3, child: Text('3')),
+              ],
+              onChanged: (v) => setState(() => _onlineBots = v ?? 0),
+            ),
+            const Text('难度', style: TextStyle(fontSize: 13)),
+            DropdownButton<int>(
+              value: _onlineBotLevel,
+              isDense: true,
+              items: const [
+                DropdownMenuItem(value: BotLevel.easy, child: Text('简单')),
+                DropdownMenuItem(value: BotLevel.normal, child: Text('普通')),
+                DropdownMenuItem(value: BotLevel.hard, child: Text('困难')),
+              ],
+              onChanged: (v) =>
+                  setState(() => _onlineBotLevel = v ?? BotLevel.normal),
             ),
             FilledButton.tonal(
-              onPressed: () => client.createRoom('sichuan'),
-              child: const Text('创建川麻换三张'),
+              onPressed: () => client.createRoom(
+                _onlineRule,
+                bots: _onlineBots,
+                botLevel: _onlineBotLevel,
+              ),
+              child: Text('创建${MahjongRule.displayName(_onlineRule)}'),
             ),
           ],
         ),
@@ -661,7 +721,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('房间 ${r.id} · ${r.rule}',
+        Text('房间 ${r.id} · ${MahjongRule.displayName(r.rule)}',
             style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
         Text(client.status),
@@ -669,20 +729,75 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         Expanded(
           child: ListView(
             children: r.players.map((p) {
-              final mark = p['id'] == r.owner ? ' (房主)' : '';
+              final mark = p.id == r.owner ? ' (房主)' : '';
+              final trailing = (isOwner && !r.inGame && p.isBot)
+                  ? IconButton(
+                      tooltip: '移除机器人',
+                      icon: const Icon(Icons.delete_outline,
+                          color: Colors.redAccent),
+                      onPressed: () => client.removeBot(p.id),
+                    )
+                  : null;
               return ListTile(
-                leading: const Icon(Icons.person),
-                title: Text('${p['name']}$mark'),
+                leading: Icon(
+                  p.isBot ? Icons.smart_toy_outlined : Icons.person,
+                  color: p.isBot ? const Color(0xFF66BB6A) : null,
+                ),
+                title: Text('${p.name}$mark'),
+                subtitle: p.isBot
+                    ? Text('机器人 · ${p.levelName}')
+                    : Text(p.online ? '在线' : '离线'),
+                trailing: trailing,
               );
             }).toList(),
           ),
         ),
-        if (isOwner && !r.inGame)
+        if (isOwner && !r.inGame) ...[
+          Row(
+            children: [
+              const Text('机器人难度', style: TextStyle(fontSize: 13)),
+              const SizedBox(width: 8),
+              DropdownButton<int>(
+                value: _roomBotLevel,
+                isDense: true,
+                items: const [
+                  DropdownMenuItem(value: BotLevel.easy, child: Text('简单')),
+                  DropdownMenuItem(value: BotLevel.normal, child: Text('普通')),
+                  DropdownMenuItem(value: BotLevel.hard, child: Text('困难')),
+                ],
+                onChanged: (v) =>
+                    setState(() => _roomBotLevel = v ?? BotLevel.normal),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: r.players.length >= 4
+                      ? null
+                      : () => client.addBot(_roomBotLevel),
+                  icon: const Icon(Icons.add, size: 18),
+                  label: Text(r.players.length >= 4 ? '房间已满' : '添加机器人'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
           FilledButton(
-            onPressed: client.startGame,
-            child: const Padding(
-              padding: EdgeInsets.symmetric(vertical: 14),
-              child: Text('开始游戏', style: TextStyle(fontSize: 18)),
+            onPressed: r.players.length >= 2 ? client.startGame : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              child: Text(
+                '开始游戏（${r.players.length}/4）',
+                style: const TextStyle(fontSize: 18),
+              ),
+            ),
+          ),
+        ] else
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Text(
+              r.inGame ? '对局进行中' : '等待房主开始游戏',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white54),
             ),
           ),
         const SizedBox(height: 8),
