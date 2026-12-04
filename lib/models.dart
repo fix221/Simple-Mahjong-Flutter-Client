@@ -139,6 +139,47 @@ class RoomState {
   }
 }
 
+/// 结算面板中每一家的成绩明细。
+///
+/// 服务端 / 本地引擎的 `game_over.result` 是弱类型 `List<Map>`，
+/// 在这里解析一次成强类型，UI 就不必从拼接好的文本里反推数字。
+class SettleRow {
+  final String name;
+  final int seat;
+  final bool won;
+  /// 杠分（正值=收杠费，负值=付杠费）。
+  final int kongDelta;
+  /// 胡牌分（不含杠费）。
+  final int winDelta;
+  /// 本局合计变化。
+  final int delta;
+  /// 结算后金币。
+  final int gold;
+
+  const SettleRow({
+    required this.name,
+    required this.seat,
+    required this.won,
+    required this.kongDelta,
+    required this.winDelta,
+    required this.delta,
+    required this.gold,
+  });
+
+  factory SettleRow.fromJson(Map<String, dynamic> j) => SettleRow(
+        name: '${j['name'] ?? ''}',
+        seat: Tile.asInt(j['seat']),
+        won: j['won'] == true,
+        kongDelta: Tile.asInt(j['kong_delta']),
+        winDelta: Tile.asInt(j['win_delta']),
+        delta: Tile.asInt(j['delta']),
+        gold: Tile.asInt(j['gold']),
+      );
+
+  bool get isGain => delta > 0;
+  bool get isLoss => delta < 0;
+}
+
 /// 通用服务端消息
 class ServerMsg {
   final String type;

@@ -7,7 +7,6 @@ import 'tile_assets.dart';
 /// Extruded mahjong tile.
 /// Face: Unicode glyph (optional photo override).
 class MahjongTile extends StatelessWidget {
-  static const String _mahjongFont = 'I.MahjongCAN';
   static const String _emojiFallback = 'Noto Color Emoji';
   final Tile? tile;
   final bool faceDown;
@@ -226,6 +225,40 @@ class MahjongTile extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 轻微入场动画：淡入 + 缩放 + 轻微位移，用于摸牌/出牌。
+class TileAppear extends StatelessWidget {
+  final Widget child;
+  final Duration duration;
+  final double offsetY;
+
+  const TileAppear({
+    super.key,
+    required this.child,
+    this.duration = const Duration(milliseconds: 200),
+    this.offsetY = -10,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: duration,
+      curve: Curves.easeOutCubic,
+      builder: (context, t, c) {
+        final v = t.clamp(0.0, 1.0);
+        return Opacity(
+          opacity: v,
+          child: Transform.translate(
+            offset: Offset(0, offsetY * (1 - v)),
+            child: Transform.scale(scale: 0.82 + 0.18 * v, child: c),
+          ),
+        );
+      },
+      child: child,
     );
   }
 }

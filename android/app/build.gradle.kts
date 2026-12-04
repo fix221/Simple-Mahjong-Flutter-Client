@@ -7,7 +7,8 @@ plugins {
 android {
     namespace = "com.mahjong.mahjong_client"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    // 纯 Dart 应用无原生代码，无需 NDK；避免 CI 下载约 1GB 的 NDK。
+    // ndkVersion = flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -25,4 +25,17 @@ class TileAssets {
   static String? facePhoto(Tile tile) => null;
 
   static String? backPhoto() => '$dir/photo/back.png';
+
+  /// 全部真实存在的牌面 asset 路径（万筒条×9 + 风×4 + 箭×3 = 34 张）。
+  /// 用于开局预缓存（precacheImage），避免对局中首次摸到某牌时异步解图的卡顿。
+  static List<String> allFacePaths() {
+    final paths = <String>[];
+    for (var suit = 0; suit <= 4; suit++) {
+      final maxNum = suit <= 2 ? 9 : (suit == 3 ? 4 : 3);
+      for (var num = 1; num <= maxNum; num++) {
+        paths.add(face(Tile(suit: suit, num: num))!);
+      }
+    }
+    return paths;
+  }
 }

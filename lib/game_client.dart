@@ -1,26 +1,39 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'engine/bot.dart';
+import 'engine/local_server.dart';
+import 'engine/tiles.dart';
 import 'models.dart';
 
 /// 连接 Go 麻将服: ws://host:8081/ws
 /// 断线后自动重连；session 按进程 PID 分文件，同机多开互不抢座位。
 class GameClient extends ChangeNotifier {
+  /// 新账号 / 单机模式起始金币（集中管理，避免魔法数散落）。
+  static const int initialGold = 10000;
+  /// 默认玩家昵称。
+  static const String defaultPlayerName = '玩家';
+
   WebSocketChannel? _ch;
   StreamSubscription? _sub;
   Timer? _heartbeat;
   Timer? _reconnectTimer;
+  Timer? _handshakeTimer;
+  int _reconnectAttempt = 0;
+  bool _socketOpening = false;
+  DateTime _lastActive = DateTime.now();
 
   String serverUrl = '';
   String playerId = '';
   /// 持久化会话 ID：杀进程后再开也应恢复
   String sessionId = '';
   String playerName = '';
-  int gold = 10000;
+  int gold = initialGold;
   String username = '';
   int userId = 0;
   bool loggedIn = false;
@@ -29,6 +42,14 @@ class GameClient extends ChangeNotifier {
   bool connected = false;
   bool _manualDisconnect = false;
   bool _sessionLoaded = false;
+
+  /// 离线单机模式
+  LocalServer? _local;
+  bool offline = false;
+  int offlineDifficulty = BotLevel.hard;
+  /// 下一局离线对战的庄家座位（跨局轮转）。
+  int offlineDealer = 0;
+  bool get isOffline => offline;
 
   RoomState? room;
   List<RoomInfo> roomList = [];
@@ -43,6 +64,11 @@ class GameClient extends ChangeNotifier {
   bool canAnOrJia = false;
   List<String> discardLog = [];
   int current = -1;
+  /// 最近一张弃牌（用于桌面高亮）。
+  Tile? lastDiscardTile;
+  int lastDiscardSeat = -1;
+  /// 摸牌序号（用于摸牌动画每次重新触发）。
+  int drawSerial = 0;
   String phase = '';
   int wall = 0;
   bool inExchange = false;
@@ -71,10 +97,12 @@ class GameClient extends ChangeNotifier {
   bool lastKongDraw = false;
   String lastWinKind = '';
   String settleText = '';
-  List<Tile> horseTiles = [];
-  int horseFan = 0;
+  /// 结算结构化明细：结算面板用表格渲染，不再从 settleText 里反推数字。
+  List<SettleRow> settleRows = [];
+  int settleFan = 0;
+  List<String> settleFanNames = [];
+  /// 推倒胡牌型倍数（七对 / 十三不靠 ×2，清一色 ×6）。本作不做买马。
   int patternMul = 1;
-  int totalMul = 0;
   bool lastHuang = false;
 
   /// Per-seat table data for 3D view
@@ -82,9 +110,17 @@ class GameClient extends ChangeNotifier {
   List<List<dynamic>> seatMelds = [];
   List<int> seatHandCounts = [];
 
-  List<dynamic> meldsOf(int seat) {
-    if (seat >= 0 && seat < seatMelds.length) return seatMelds[seat];
-    return const [];
+  /// 结算后亮出的各家手牌（按座位）。为空表示未结算。
+  List<List<Tile>> revealedHands = [];
+  bool gameOver = false;
+  bool get revealAll => revealedHands.isNotEmpty;
+
+  /// 关闭结算面板，返回大厅/房间。
+  void dismissGameOver() {
+    gameOver = false;
+    // 同时收回亮出的手牌，否则回到大厅/房间后别人的牌还是明着的。
+    revealedHands = [];
+    notifyListeners();
   }
 
   /// Per-process session so two clients on one device keep different player IDs.
@@ -138,6 +174,9 @@ class GameClient extends ChangeNotifier {
 
   Future<void> connect(String url, String name) async {
     _manualDisconnect = false;
+    // 手动重连是一次全新的尝试，退避计数必须归零，
+    // 否则上次累积的 attempt 会让新连接起步就等很久。
+    _reconnectAttempt = 0;
     serverUrl = url.trim();
     await _loadSession();
     // 用户输入的名字优先；若空则用本地缓存名
@@ -145,21 +184,32 @@ class GameClient extends ChangeNotifier {
     if (n.isNotEmpty) {
       playerName = n;
     } else if (playerName.isEmpty) {
-      playerName = '玩家';
+      playerName = defaultPlayerName;
     }
     await _saveSession();
     await _openSocket();
   }
 
   Future<void> _openSocket() async {
+    if (_socketOpening) return; // 防重入：避免并发双连接竞态
+    _socketOpening = true;
+    try {
+      await _openSocketInner();
+    } finally {
+      _socketOpening = false;
+    }
+  }
+
+  Future<void> _openSocketInner() async {
     await _cleanupSocket(closeSink: true);
     await _loadSession();
     status = sessionId.isNotEmpty ? '重连中...' : '连接中...';
-        notifyListeners();
+    notifyListeners();
     try {
       final uri = Uri.parse(serverUrl);
       _ch = WebSocketChannel.connect(uri);
-      connected = true;
+      // 仅当 WebSocket 底层握手成功、sub 建立后才置为已连接；
+      // 这里握手由 stream 首帧驱动，仍先给连接中状态。
       status = '已连接，等待服务器...';
       notifyListeners();
       _sub = _ch!.stream.listen(
@@ -179,8 +229,21 @@ class GameClient extends ChangeNotifier {
           }
         },
       );
+      connected = true;
       _startHeartbeat();
+      // 握手超时：若在 _HANDSHAKE_TIMEOUT 内未收到服务器任何消息，判为连接失败并重连，
+      // 避免目标不可达时 UI 长期停留在“已连接”假象。
+      _handshakeTimer?.cancel();
+      _handshakeTimer = Timer(_HANDSHAKE_TIMEOUT, () {
+        if (!connected || _manualDisconnect) return;
+        status = '连接超时（服务器无响应）';
+        connected = false;
+        notifyListeners();
+        _cleanupSocket(closeSink: true);
+        _scheduleReconnect();
+      });
     } catch (e) {
+      _handshakeTimer?.cancel();
       status = '连接失败: $e';
       connected = false;
       notifyListeners();
@@ -188,18 +251,35 @@ class GameClient extends ChangeNotifier {
     }
   }
 
+  static const Duration _HANDSHAKE_TIMEOUT = Duration(seconds: 8);
+
   void _startHeartbeat() {
     _heartbeat?.cancel();
+    _lastActive = DateTime.now();
     _heartbeat = Timer.periodic(const Duration(seconds: 20), (_) {
-      if (connected) send('ping');
+      if (!connected) return;
+      // 若超过 50s 未收到服务器任何消息(pong/数据),判定为死链,强制重连。
+      final idle = DateTime.now().difference(_lastActive);
+      if (idle.inSeconds > 50) {
+        status = '服务器心跳超时，重新连接...';
+        connected = false;
+        notifyListeners();
+        _cleanupSocket(closeSink: true);
+        _scheduleReconnect();
+        return;
+      }
+      send('ping');
     });
   }
 
   void _scheduleReconnect() {
     if (_manualDisconnect) return;
     if (serverUrl.isEmpty) return;
-        _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 1), () {
+    _reconnectTimer?.cancel();
+    // 指数退避:1,2,4,8,16,30,30,... 封顶 30s。
+    final delaySec = math.min(1 << (_reconnectAttempt > 5 ? 5 : _reconnectAttempt), 30);
+    _reconnectAttempt++;
+    _reconnectTimer = Timer(Duration(seconds: delaySec), () {
       if (_manualDisconnect || connected) return;
       status = sessionId.isNotEmpty ? '自动恢复会话...' : '自动重连...';
       notifyListeners();
@@ -208,6 +288,10 @@ class GameClient extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    if (offline) {
+      stopOffline();
+      return;
+    }
     _manualDisconnect = true;
     _reconnectTimer?.cancel();
     _heartbeat?.cancel();
@@ -225,9 +309,85 @@ class GameClient extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 开始一局离线人机对战。[dealer] 为庄家座位，不传则随机。
+  /// [name] 为牌桌上显示的昵称（沿用连接页填写的名字）。
+  void startOffline(
+    String rule, {
+    int bots = 3,
+    int difficulty = BotLevel.hard,
+    int? dealer,
+    String? name,
+  }) {
+    stopOffline();
+    offline = true;
+    offlineDifficulty = difficulty;
+    final seatCount = bots + 1;
+    final initDealer =
+        (dealer ?? (DateTime.now().millisecondsSinceEpoch % seatCount))
+            .clamp(0, seatCount - 1);
+    offlineDealer = initDealer;
+    _manualDisconnect = true;
+    _reconnectTimer?.cancel();
+    _heartbeat?.cancel();
+    sessionId = '';
+    playerId = 'OFFLINE';
+    final keepName = (name ?? playerName).trim();
+    playerName = keepName.isEmpty ? '我' : keepName;
+    username = '';
+    userId = 0;
+    loggedIn = true;
+    guestMode = true;
+    serverUrl = '';
+    room = null;
+    gold = initialGold;
+    inGame = true;
+    connected = true;
+    this.rule = rule;
+    mySeat = 0;
+    status = '单机开局 · ${MahjongRule.displayName(rule)}';
+    _local = LocalServer(
+      rule: rule,
+      botCount: bots,
+      difficulty: difficulty,
+      initialDealer: initDealer,
+      humanName: playerName,
+      emit: (type, data) => _handle(ServerMsg(type: type, data: data)),
+    );
+    _local!.start();
+    notifyListeners();
+  }
+
+  /// 退出离线模式并回到主界面。
+  void stopOffline() {
+    if (_local != null) {
+      _local!.dispose();
+      _local = null;
+    }
+    if (offline || connected) {
+      offline = false;
+      connected = false;
+      inGame = false;
+      inDingQue = false;
+      inExchange = false;
+      showActions = false;
+      sessionId = '';
+      playerId = '';
+      status = '未连接';
+      notifyListeners();
+    }
+  }
+
+  /// 离线再来一局（庄家按上一局结果轮转）。
+  void restartOffline() {
+    final r = rule.isEmpty ? MahjongRule.tuidaohu : rule;
+    startOffline(r, difficulty: offlineDifficulty, dealer: offlineDealer);
+  }
+
   Future<void> _cleanupSocket({required bool closeSink}) async {
     _heartbeat?.cancel();
     _heartbeat = null;
+    _handshakeTimer?.cancel();
+    _handshakeTimer = null;
     await _sub?.cancel();
     _sub = null;
     if (closeSink) {
@@ -236,6 +396,18 @@ class GameClient extends ChangeNotifier {
       } catch (_) {}
     }
     _ch = null;
+  }
+
+  @override
+  void dispose() {
+    _manualDisconnect = true;
+    _reconnectTimer?.cancel();
+    _heartbeat?.cancel();
+    _sub?.cancel();
+    _ch?.sink.close();
+    _local?.dispose();
+    _local = null;
+    super.dispose();
   }
 
   void onAppResumed() {
@@ -250,6 +422,10 @@ class GameClient extends ChangeNotifier {
   }
 
   void send(String type, [Map<String, dynamic>? data]) {
+    if (_local != null) {
+      _local!.handle(type, data ?? <String, dynamic>{});
+      return;
+    }
     if (_ch == null || !connected) return;
     final payload = <String, dynamic>{'type': type};
     if (data != null) payload['data'] = data;
@@ -269,6 +445,10 @@ class GameClient extends ChangeNotifier {
   }
 
   void _onData(dynamic raw) {
+    // 收到首条服务器消息即证明握手成功，取消握手超时。
+    _handshakeTimer?.cancel();
+    _lastActive = DateTime.now();
+    if (_reconnectAttempt > 0) _reconnectAttempt = 0; // 收到数据即重置退避
     try {
       final msg = ServerMsg.fromRaw(raw as String);
       _handle(msg);
@@ -276,6 +456,11 @@ class GameClient extends ChangeNotifier {
       status = '解析消息失败: $e';
       notifyListeners();
     }
+  }
+
+  @visibleForTesting
+  void debugHandle(String type, dynamic data) {
+    _handle(ServerMsg(type: type, data: data));
   }
 
   Map<String, dynamic> _map(dynamic d) {
@@ -326,6 +511,10 @@ class GameClient extends ChangeNotifier {
         final newId = '${m['id'] ?? ''}';
         playerId = newId;
         if (m['gold'] != null) gold = Tile.asInt(m['gold']);
+        if (offline) {
+          status = '单机模式';
+          break;
+        }
         // resume first if same machine session
         if (sessionId.isNotEmpty && sessionId != newId) {
           status = '连接成功，自动恢复...';
@@ -500,9 +689,13 @@ class GameClient extends ChangeNotifier {
         phase = inExchange ? 'exchange' : '';
         current = -1;
         discardLog = [];
+        lastDiscardTile = null;
+        lastDiscardSeat = -1;
         selectedIndices = [];
         showActions = false;
         wonSeats.clear();
+        revealedHands = [];
+        gameOver = false;
         myQue = -1;
         allQue = [];
         highlightIds.clear();
@@ -514,7 +707,10 @@ class GameClient extends ChangeNotifier {
         robKong = false;
         lastKongDraw = false;
         settleText = '';
-        horseTiles = [];
+        settleRows = [];
+        settleFan = 0;
+        settleFanNames = [];
+        patternMul = 1;
         lastHuang = false;
         dealer = Tile.asInt(m['dealer']);
         sealedN = Tile.asInt(m['sealed']);
@@ -548,10 +744,12 @@ class GameClient extends ChangeNotifier {
             ? Tile.fromJson(Map<String, dynamic>.from(m['tile'] as Map))
             : null;
         if (tile != null) {
-          _ensureSeats(seat + 1 > playerNames.length ? seat + 1 : (playerNames.isEmpty ? 4 : playerNames.length));
+          _ensureSeats(math.max(seat + 1, playerNames.length));
           if (seat >= 0 && seat < seatDiscards.length) {
             seatDiscards[seat] = [...seatDiscards[seat], tile];
           }
+          lastDiscardTile = tile;
+          lastDiscardSeat = seat;
           if (seat >= 0 && seat < seatHandCounts.length) {
             // after discard, hand is 13-ish; server doesn't send count
             if (seat == mySeat) {
@@ -570,6 +768,7 @@ class GameClient extends ChangeNotifier {
         break;
       case 'draw':
         final m = _map(d);
+        drawSerial++;
         hand = _tiles(m['hand']);
         hand.sort((a, b) => a.id.compareTo(b.id));
         if (m['melds'] is List) {
@@ -597,6 +796,16 @@ class GameClient extends ChangeNotifier {
         lastKongDraw = m['kong_draw'] == true;
         if (t != null) {
           status = lastKongDraw ? '杠后补牌 ${t.label}' : '摸到 ${t.label}';
+        }
+        break;
+      case 'seat_draw':
+        final m = _map(d);
+        final seat = Tile.asInt(m['seat']);
+        if (seat >= 0) {
+          _ensureSeats(seat + 1);
+          if (seat != mySeat) {
+            seatHandCounts[seat] = seatHandCounts[seat] + 1;
+          }
         }
         break;
       case 'hand':
@@ -673,6 +882,8 @@ class GameClient extends ChangeNotifier {
         }
         inDingQue = false;
         phase = 'discard';
+        // 川麻的庄家是在定缺结束后才确立的，这里补同步，否则「庄」标签标错座位。
+        if (m['dealer'] != null) dealer = Tile.asInt(m['dealer']);
         final draw = m['draw'] is Map
             ? Tile.fromJson(Map<String, dynamic>.from(m['draw'] as Map))
             : null;
@@ -791,6 +1002,9 @@ class GameClient extends ChangeNotifier {
           canAnOrJia = false;
           robKong = false;
           actionSelf = false;
+          // 已胡之后杠选项作废，不清会在血战继续时残留上一轮的按钮。
+          anKongOptions = [];
+          jiaKongOptions = [];
           highlightIds.clear();
           status = 'P$seat $kindHint！血战继续（已胡 ${wonSeats.length} 人）';
           notice = status;
@@ -802,13 +1016,6 @@ class GameClient extends ChangeNotifier {
         discardLog.add('P$seat $kindHint');
         break;
       case 'game_over':
-        if (rule == 'sichuan' && inGame && wonSeats.isNotEmpty) {
-          final m = _map(d);
-          if (m['result'] is List) {
-            // Keep the live Sichuan table if the server is still advancing rounds.
-            break;
-          }
-        }
         inGame = false;
         inDingQue = false;
         inExchange = false;
@@ -818,17 +1025,24 @@ class GameClient extends ChangeNotifier {
         lastHuang = m['huang'] == true;
         if (m['dealer'] != null) dealer = Tile.asInt(m['dealer']);
         final detail = m['detail'];
-        horseTiles = [];
-        horseFan = 0;
         patternMul = 1;
-        totalMul = 0;
+        var fan = 0;
+        var fanNames = <String>[];
+        Tile? chickenTile;
+        var chickens = <int>[];
         if (detail is Map) {
-          horseTiles = _tiles(detail['horse_tiles']);
-          horseFan = Tile.asInt(detail['horse_fan']);
           patternMul = Tile.asInt(detail['pattern_mul']);
           if (patternMul <= 0) patternMul = 1;
-          totalMul = Tile.asInt(detail['total_mul']);
           lastWinKind = '${detail['win_kind'] ?? lastWinKind}';
+          fan = Tile.asInt(detail['fan']);
+          final names = detail['names'];
+          if (names is List) fanNames = names.map((e) => '$e').toList();
+          final ct = detail['chicken_tile'];
+          if (ct is Map) {
+            chickenTile = Tile.fromJson(Map<String, dynamic>.from(ct));
+          }
+          final ck = detail['chickens'];
+          if (ck is List) chickens = ck.map((e) => Tile.asInt(e)).toList();
         }
         final lines = <String>[];
         if (lastHuang) {
@@ -836,31 +1050,46 @@ class GameClient extends ChangeNotifier {
         } else {
           lines.add('胡牌结算');
           if (lastWinKind.isNotEmpty) lines.add('方式: $lastWinKind');
-          if (horseTiles.isNotEmpty) {
-            lines.add(
-                '买马: ${horseTiles.map((t) => t.label).join(' ')}  有效番=$horseFan');
+          if (fan > 0) {
+            lines.add('番数: $fan 番${fanNames.isEmpty ? "" : "（${fanNames.join("、")}）"}');
           }
-          lines.add('牌型倍数=$patternMul  总倍数=$totalMul');
+          if (patternMul > 1) {
+            lines.add('牌型倍数: ×$patternMul');
+          }
+          if (chickenTile != null) {
+            lines.add('翻鸡: ${chickenTile.label}  各家鸡数: ${chickens.join("/")}');
+          }
         }
+        settleRows = [];
         final result = m['result'];
+        final revealLen = (playerNames.isNotEmpty)
+            ? playerNames.length
+            : (result is List ? result.length : 4);
+        revealedHands = List.generate(revealLen, (_) => <Tile>[]);
         if (result is List) {
           for (final r in result) {
             if (r is Map) {
-              final name = '${r['name']}';
-              final won = r['won'] == true;
-              final kd = Tile.asInt(r['kong_delta']);
-              final wd = Tile.asInt(r['win_delta']);
-              final dlt = Tile.asInt(r['delta']);
-              final g = Tile.asInt(r['gold']);
-              final sign = dlt >= 0 ? '+$dlt' : '$dlt';
-              lines.add(
-                  '$name ${won ? "胡" : "未胡"}  杠$kd 胡$wd 合计$sign  金币$g');
-              // update local gold if me
-              if (name == playerName && r['gold'] != null) {
-                gold = g;
+              final row = SettleRow.fromJson(Map<String, dynamic>.from(r));
+              settleRows.add(row);
+              // 用座位号判定「自己」：昵称可以重复、也能随时改，按名字匹配会串。
+              if (row.seat == mySeat) gold = row.gold;
+              final rh = _tiles(r['hand'])
+                ..sort((a, b) => a.id.compareTo(b.id));
+              if (row.seat >= 0 && row.seat < revealedHands.length) {
+                revealedHands[row.seat] = rh;
               }
+              final sign = row.delta >= 0 ? '+${row.delta}' : '${row.delta}';
+              lines.add('${row.name} ${row.won ? "胡" : "未胡"}  '
+                  '杠${row.kongDelta} 胡${row.winDelta} 合计$sign  金币${row.gold}');
             }
           }
+        }
+        settleRows.sort((a, b) => a.seat.compareTo(b.seat));
+        settleFan = fan;
+        settleFanNames = List<String>.from(fanNames);
+        gameOver = true;
+        if (offline && m['next_dealer'] != null) {
+          offlineDealer = Tile.asInt(m['next_dealer']);
         }
         settleText = lines.join('\n');
         lastError = settleText;
@@ -876,6 +1105,7 @@ class GameClient extends ChangeNotifier {
   }
 
 
+  /// 只扩容、不截断，避免高座位玩家的弃牌/副露被清空。
   void _ensureSeats(int n) {
     if (n <= 0) n = 4;
     while (seatDiscards.length < n) {
@@ -886,11 +1116,6 @@ class GameClient extends ChangeNotifier {
     }
     while (seatHandCounts.length < n) {
       seatHandCounts.add(13);
-    }
-    if (seatDiscards.length > n) {
-      seatDiscards = seatDiscards.sublist(0, n);
-      seatMelds = seatMelds.sublist(0, n);
-      seatHandCounts = seatHandCounts.sublist(0, n);
     }
   }
 
@@ -985,8 +1210,26 @@ class GameClient extends ChangeNotifier {
   void startGame() => send('start_game');
 
   void discard(Tile t) {
+    // 误触保护：对局结束、换三张/定缺阶段点了手牌，或者根本不是自己回合，
+    // 以前会照样把出牌请求发出去。这里拦下来，并给出提示说明为什么没反应。
+    if (gameOver || !inGame) return;
+    if (inExchange || inDingQue || phase == 'exchange' || phase == 'dingque') {
+      _reject('请先完成换三张 / 定缺');
+      return;
+    }
+    if (current != mySeat || phase == 'wait_action') {
+      _reject('还没轮到你出牌');
+      return;
+    }
     send('discard', {'tile': t.toJson()});
     status = '出牌 ${t.label}';
+    notifyListeners();
+  }
+
+  /// 无效操作：状态栏 + 浮动提示都给，牌桌上没有状态栏，只写 status 会看不见。
+  void _reject(String msg) {
+    status = msg;
+    notice = msg;
     notifyListeners();
   }
 

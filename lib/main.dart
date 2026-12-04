@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'engine/bot.dart';
+import 'engine/tiles.dart';
 import 'game_client.dart';
 import 'models.dart';
+import 'settings.dart';
 import 'widgets/table_3d.dart';
 
 void main() {
@@ -14,6 +17,11 @@ void main() {
     DeviceOrientation.landscapeLeft,
     DeviceOrientation.landscapeRight,
   ]);
+  SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    systemNavigationBarColor: Color(0xFF08120A),
+  ));
   runApp(const MahjongApp());
 }
 
@@ -22,15 +30,54 @@ class MahjongApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xFF2E7D32),
+      brightness: Brightness.dark,
+    );
     return MaterialApp(
       title: '麻将',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF1B5E20),
-          brightness: Brightness.dark,
-        ),
+        colorScheme: scheme,
         useMaterial3: true,
+        scaffoldBackgroundColor: const Color(0xFF08120A),
+        appBarTheme: const AppBarTheme(
+          centerTitle: true,
+          elevation: 0,
+          backgroundColor: Color(0xFF0D1F10),
+          foregroundColor: Colors.white,
+          titleTextStyle: TextStyle(
+            fontSize: 20,
+            fontWeight: FontWeight.w800,
+            color: Colors.white,
+          ),
+        ),
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+        ),
+        cardTheme: CardThemeData(
+          color: const Color(0xFF12241A),
+          elevation: 2,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: const Color(0xFF102018),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: const BorderSide(color: Colors.white24),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: const BorderSide(color: Colors.white24),
+          ),
+        ),
       ),
       home: const HomePage(),
     );
@@ -46,19 +93,45 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final client = GameClient();
-  final urlCtrl = TextEditingController(text: 'ws://example.com/ws');
+  final urlCtrl = TextEditingController();
   final nameCtrl = TextEditingController();
   final userCtrl = TextEditingController();
   final passCtrl = TextEditingController();
   final roomCtrl = TextEditingController();
   bool _registerMode = false;
+  int _offlineDiff = BotLevel.hard;
+  bool _lastNotifiedMyTurn = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    nameCtrl.text = '玩家${DateTime.now().millisecond % 1000}';
+    nameCtrl.text = _randomGuestName();
     client.addListener(_onUpdate);
+    _loadSaved();
+  }
+
+  /// 生成本地默认游客昵称（不落库，仅在无缓存名时使用）。
+  String _randomGuestName() {
+    final rand = DateTime.now().millisecondsSinceEpoch % 100000;
+    return '玩家$rand';
+  }
+
+  /// 读取本机保存的服务器地址与昵称（首次为空）。
+  Future<void> _loadSaved() async {
+    final url = await AppSettings.serverUrl();
+    final name = await AppSettings.playerName();
+    if (!mounted) return;
+    setState(() {
+      if (url.isNotEmpty && urlCtrl.text.isEmpty) urlCtrl.text = url;
+      if (name.isNotEmpty) nameCtrl.text = name;
+    });
+  }
+
+  void _connect() {
+    AppSettings.setServerUrl(urlCtrl.text);
+    AppSettings.setPlayerName(nameCtrl.text);
+    client.connect(urlCtrl.text, nameCtrl.text);
   }
 
   @override
@@ -71,38 +144,37 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _onUpdate() {
     if (!mounted) return;
+    // 回合提示：轮到我且刚切换到我时，给出轻触觉 + 提示音，避免错过操作。
+    final myTurnNow =
+        client.inGame && !client.gameOver &&
+        client.current == client.mySeat && client.phase == 'discard';
+    if (myTurnNow && !_lastNotifiedMyTurn) {
+      _lastNotifiedMyTurn = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        HapticFeedback.lightImpact();
+        SystemSound.play(SystemSoundType.click);
+      });
+    } else if (!myTurnNow) {
+      _lastNotifiedMyTurn = false;
+    }
     setState(() {});
     if (client.notice.isNotEmpty) {
       final n = client.notice;
       client.notice = '';
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(n), duration: const Duration(seconds: 3)),
-        );
-      });
-    }
-    if (client.status.contains('对局结束') && client.settleText.isNotEmpty) {
-      final text = client.settleText;
-      client.settleText = '';
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        showDialog(
-          context: context,
-          builder: (_) => AlertDialog(
-            title: Text(client.lastHuang ? '流局结算' : '胡牌结算'),
-            content: SingleChildScrollView(child: Text(text)),
-            actions: [
-              TextButton(
-                onPressed: () {
-                  client.lastError = '';
-                  Navigator.pop(context);
-                },
-                child: const Text('确定'),
-              ),
-            ],
-          ),
-        );
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(n),
+              duration: const Duration(seconds: 2),
+              // 浮动显示并抬高，避免盖住底部的操作栏（碰/杠/胡/过）。
+              behavior: SnackBarBehavior.floating,
+              margin: const EdgeInsets.fromLTRB(12, 0, 12, 88),
+            ),
+          );
       });
     }
   }
@@ -112,6 +184,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     client.removeListener(_onUpdate);
     client.disconnect();
+    // dispose 会取消心跳/定时器/流订阅并关闭 socket，避免资源泄漏
+    client.dispose();
     urlCtrl.dispose();
     nameCtrl.dispose();
     userCtrl.dispose();
@@ -125,13 +199,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return s.width > s.height;
   }
 
+  /// 顶栏标题。
+  /// 旧实现写死 `loggedIn ? username : ...`，而单机模式 loggedIn=true、username=''，
+  /// 标题会渲染成「 · 10000币 · OFFLINE」；这里统一取「谁 · 多少币 · 身份」。
+  String get _titleText {
+    if (!client.connected) return _landscape ? '麻将' : '麻将 · 推倒胡/川麻';
+    final who = client.username.isNotEmpty
+        ? client.username
+        : (client.playerName.trim().isEmpty ? '游客' : client.playerName);
+    final parts = <String>[who, '${client.gold}币'];
+    if (client.isOffline) {
+      parts.add('单机');
+    } else if (client.playerId.isNotEmpty) {
+      parts.add(client.playerId);
+    }
+    return parts.join(' · ');
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(client.connected
-            ? '${client.loggedIn ? client.username : (client.playerName.isEmpty ? '游客' : client.playerName)} · ${client.gold}币 · ${client.playerId}'
-            : (_landscape ? '麻将' : '麻将 · 推倒胡/川麻')),
+        title: Text(
+          _titleText,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
           if (client.connected)
             IconButton(
@@ -147,16 +240,60 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 padding: EdgeInsets.all(_landscape ? 8 : 12),
                 child: _connectPage(),
               )
-            : client.inGame
-                ? _gameTable()
-                : Padding(
-                    padding: EdgeInsets.all(_landscape ? 8 : 12),
-                    child: client.room != null
-                        ? _room()
-                        : (client.loggedIn || client.status.startsWith('游客')
-                            ? _lobby()
-                            : _authPage()),
-                  ),
+            : client.isOffline
+                ? (client.inGame || client.gameOver
+                    ? _gameTable()
+                    : _offlineEnd())
+                : (client.inGame || client.gameOver)
+                    ? _gameTable()
+                    : Padding(
+                        padding: EdgeInsets.all(_landscape ? 8 : 12),
+                        child: client.room != null
+                            ? _room()
+                            : (client.loggedIn || client.status.startsWith('游客')
+                                ? _lobby()
+                                : _authPage()),
+                      ),
+      ),
+    );
+  }
+
+  Widget _logo() {
+    return Container(
+      width: 76,
+      height: 76,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF43A047), Color(0xFF1B5E20)],
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.green.withValues(alpha: 0.35),
+            blurRadius: 18,
+            spreadRadius: 1,
+          ),
+        ],
+      ),
+      alignment: Alignment.center,
+      child: const Text(
+        '麻',
+        style: TextStyle(
+          fontSize: 40,
+          fontWeight: FontWeight.w900,
+          color: Colors.white,
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionCard({required Widget child}) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: child,
       ),
     );
   }
@@ -167,33 +304,175 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         constraints: const BoxConstraints(maxWidth: 480),
         child: ListView(
           shrinkWrap: true,
+          padding: const EdgeInsets.all(16),
           children: [
-            Text('麻将',
-                style: Theme.of(context).textTheme.headlineSmall,
-                textAlign: TextAlign.center),
-            const SizedBox(height: 8),
-            Text('连接服务器',
-                style: Theme.of(context).textTheme.titleMedium,
-                textAlign: TextAlign.center),
-            const SizedBox(height: 16),
-            TextField(
-              controller: urlCtrl,
-              decoration: const InputDecoration(
-                labelText: 'WebSocket 地址',
-                hintText: 'ws://IP:8081/ws',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 16),
-            FilledButton(
-              onPressed: () => client.connect(urlCtrl.text, nameCtrl.text),
-              child: const Padding(
-                padding: EdgeInsets.symmetric(vertical: 14),
-                child: Text('连接', style: TextStyle(fontSize: 18)),
-              ),
-            ),
+            Center(child: _logo()),
             const SizedBox(height: 12),
-            Text(client.status, textAlign: TextAlign.center),
+            Text(
+              '麻将',
+              textAlign: TextAlign.center,
+              style: Theme.of(context)
+                  .textTheme
+                  .headlineMedium
+                  ?.copyWith(fontWeight: FontWeight.w900),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              '推倒胡 · 川麻 · 贵阳捉鸡 · 广东大和',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.white60, fontSize: 13),
+            ),
+            const SizedBox(height: 20),
+            _sectionCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.wifi, color: Color(0xFF66BB6A), size: 20),
+                      const SizedBox(width: 8),
+                      Text('连接服务器',
+                          style: Theme.of(context).textTheme.titleMedium),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: urlCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'WebSocket 地址',
+                      hintText: 'ws://服务器地址:8081/ws',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  // 昵称以前只藏在「游客进入」里，联机和单机都改不了名字；
+                  // 提到这里后两种模式共用同一个名字。
+                  TextField(
+                    controller: nameCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '昵称',
+                      hintText: '牌桌上显示的名字，可留空',
+                    ),
+                    onChanged: (v) => AppSettings.setPlayerName(v),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton(
+                    onPressed: _connect,
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 10),
+                      child: Text('连接', style: TextStyle(fontSize: 17)),
+                    ),
+                  ),
+                  if (client.status.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Text(client.status,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.amber, fontSize: 13)),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            _sectionCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.smart_toy_outlined,
+                          color: Color(0xFF66BB6A), size: 20),
+                      const SizedBox(width: 8),
+                      Text('离线人机（无需联网）',
+                          style: Theme.of(context).textTheme.titleMedium),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  const Text('机器人难度', style: TextStyle(fontSize: 13)),
+                  const SizedBox(height: 8),
+                  Center(
+                    child: SegmentedButton<int>(
+                      segments: const [
+                        ButtonSegment(value: BotLevel.easy, label: Text('简单')),
+                        ButtonSegment(value: BotLevel.normal, label: Text('普通')),
+                        ButtonSegment(value: BotLevel.hard, label: Text('困难')),
+                      ],
+                      selected: {_offlineDiff},
+                      onSelectionChanged: (s) =>
+                          setState(() => _offlineDiff = s.first),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  for (final r in const [
+                    MahjongRule.tuidaohu,
+                    MahjongRule.sichuan,
+                    MahjongRule.guiyang,
+                    MahjongRule.guangdong,
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: FilledButton.tonal(
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                        ),
+                        onPressed: () {
+                          final n = nameCtrl.text.trim();
+                          AppSettings.setPlayerName(n);
+                          client.startOffline(
+                            r,
+                            difficulty: _offlineDiff,
+                            name: n,
+                          );
+                        },
+                        child: Text(
+                          '单机 · ${MahjongRule.displayName(r)}',
+                          style: const TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    '1 名玩家 + 3 名机器人，本地引擎运行，可离线游玩。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12, color: Colors.white54),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _offlineEnd() {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text('本局结束 · ${MahjongRule.displayName(client.rule)}',
+                style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 12),
+            if (client.lastError.isNotEmpty)
+              Expanded(
+                child: SingleChildScrollView(
+                  child: Text(client.lastError, textAlign: TextAlign.center),
+                ),
+              ),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: () => client.restartOffline(),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                child: Text('再来一局', style: TextStyle(fontSize: 18)),
+              ),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton(
+              onPressed: () => client.stopOffline(),
+              child: const Text('返回主界面'),
+            ),
           ],
         ),
       ),
@@ -265,19 +544,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               child: Text(_registerMode ? '已有账号？去登录' : '没有账号？注册'),
             ),
             const Divider(height: 32),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(
-                labelText: '游客昵称',
-                border: OutlineInputBorder(),
-              ),
+            const Text(
+              '以游客身份进入（金币不持久，昵称沿用上面填写的名字）',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.white54, fontSize: 12),
             ),
             const SizedBox(height: 8),
             OutlinedButton(
-              onPressed: () => client.enterAsGuest(nameCtrl.text),
+              onPressed: () {
+                final n = nameCtrl.text.trim();
+                AppSettings.setPlayerName(n);
+                client.enterAsGuest(n);
+              },
               child: const Padding(
                 padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text('游客进入（金币不持久）'),
+                child: Text('游客进入'),
               ),
             ),
           ],
@@ -417,113 +698,493 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _gameTable() {
-    return Column(
+    final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Expanded(
           child: Table3D(
             client: client,
             onHandTap: (tile, index) {
+              if (client.gameOver) return;
               if (client.inExchange) {
                 client.toggleSelectAt(index);
-              } else if (!client.inDingQue) {
+              } else {
+                // 定缺阶段 / 非自己回合的误触，由 GameClient.discard 内部拦截并提示。
                 client.discard(tile);
               }
             },
           ),
         ),
         if (client.inDingQue) _dingQueBar(),
-        if (client.inExchange)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
-            child: FilledButton(
-              onPressed:
-                  client.selectedCount == 3 ? client.confirmExchange : null,
-              child: Text('确认换三张 (${client.selectedCount}/3)'),
+        if (client.inExchange) _exchangeBar(),
+        if (client.showActions && !client.gameOver) _actionBar(),
+      ],
+    );
+    if (!client.gameOver) return content;
+    return Stack(
+      children: [
+        content,
+        Positioned.fill(child: _resultOverlay()),
+      ],
+    );
+  }
+
+  /// 本局是否真有人胡。
+  /// 川麻血战会出现「已经有人胡过 + 最后牌墙摸空」同时成立的情况，
+  /// 这时标题不该写「流局结算」——分是照算的。
+  bool get _someoneWon => client.settleRows.any((r) => r.won);
+
+  /// 结算面板：牌桌仍显示（各家手牌已亮出），上方覆盖成绩。
+  ///
+  /// 成绩用表格渲染。旧版是把服务端拼好的多行文本整段贴出来，
+  /// 数字对不齐，四家输赢要逐行去读。
+  Widget _resultOverlay() {
+    final rows = client.settleRows;
+    final fallback = client.settleText.isEmpty ? '对局结束' : client.settleText;
+    final chips = _resultChips();
+    return Container(
+      color: Colors.black.withValues(alpha: 0.66),
+      alignment: Alignment.center,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480, maxHeight: 580),
+        child: Card(
+          color: const Color(0xFF16261A),
+          elevation: 12,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: const BorderSide(color: Color(0xFF2E7D32), width: 1.5),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 14),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  client.lastHuang && !_someoneWon
+                      ? '流局结算'
+                      : (_someoneWon ? '胡牌结算' : '本局结算'),
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w900,
+                    color: Colors.amber,
+                  ),
+                ),
+                if (chips.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.center,
+                    children: chips,
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: rows.isEmpty
+                        ? Text(
+                            fallback,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              height: 1.6,
+                              color: Colors.white,
+                            ),
+                          )
+                        : _settleTable(rows),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                if (client.isOffline)
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 36, vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    onPressed: () => client.restartOffline(),
+                    child: const Text(
+                      '再来一局',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                    ),
+                  )
+                else
+                  FilledButton(
+                    onPressed: () => client.dismissGameOver(),
+                    child: const Text('继续'),
+                  ),
+                const SizedBox(height: 6),
+                TextButton(
+                  onPressed: () {
+                    if (client.isOffline) {
+                      client.stopOffline();
+                    } else {
+                      client.dismissGameOver();
+                    }
+                  },
+                  child: Text(client.isOffline ? '返回主界面' : '返回大厅'),
+                ),
+              ],
             ),
           ),
-        if (client.showActions) _actionBar(),
+        ),
+      ),
+    );
+  }
+
+  static String _winKindName(String k) {
+    switch (k) {
+      case 'self':
+        return '自摸';
+      case 'ron':
+        return '点炮';
+      case 'rob_jia':
+        return '抢杠胡';
+      case 'ming_flower':
+        return '点杠开花';
+      default:
+        return k;
+    }
+  }
+
+  static String _signed(int v) => v > 0 ? '+$v' : '$v';
+
+  /// 结算摘要：方式 / 番数（番型）/ 牌型倍数。
+  List<Widget> _resultChips() {
+    if (!_someoneWon) return const [];
+    final chips = <Widget>[];
+    if (client.lastWinKind.isNotEmpty) {
+      chips.add(_resultChip(
+        '方式 ${_winKindName(client.lastWinKind)}',
+        const Color(0xFF37474F),
+      ));
+    }
+    if (client.settleFan > 0) {
+      final names = client.settleFanNames;
+      chips.add(_resultChip(
+        '番数 ${client.settleFan}${names.isEmpty ? "" : "（${names.join("、")}）"}',
+        const Color(0xFF6A1B9A),
+      ));
+    }
+    if (client.patternMul > 1) {
+      chips.add(_resultChip(
+        '牌型倍数 ×${client.patternMul}',
+        const Color(0xFF00838F),
+      ));
+    }
+    return chips;
+  }
+
+  Widget _resultChip(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
+
+  Widget _headCell(String text, TextAlign align) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
+      child: Text(
+        text,
+        textAlign: align,
+        style: const TextStyle(
+          fontSize: 12,
+          color: Colors.white54,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
+
+  Widget _numCell(String text, {Color color = Colors.white}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 2),
+      child: Text(
+        text,
+        textAlign: TextAlign.right,
+        style: TextStyle(
+          fontSize: 13,
+          color: color,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  /// 四家成绩表：玩家 / 结果 / 杠 / 胡 / 合计 / 金币，自己那行高亮。
+  Widget _settleTable(List<SettleRow> rows) {
+    return Table(
+      columnWidths: const {
+        0: FlexColumnWidth(2.4),
+        1: FlexColumnWidth(1.0),
+        2: FlexColumnWidth(1.0),
+        3: FlexColumnWidth(1.0),
+        4: FlexColumnWidth(1.5),
+        5: FlexColumnWidth(1.6),
+      },
+      defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+      children: [
+        TableRow(children: [
+          _headCell('玩家', TextAlign.left),
+          _headCell('结果', TextAlign.center),
+          _headCell('杠', TextAlign.right),
+          _headCell('胡', TextAlign.right),
+          _headCell('合计', TextAlign.right),
+          _headCell('金币', TextAlign.right),
+        ]),
+        for (final r in rows)
+          TableRow(
+            decoration: r.seat == client.mySeat
+                ? BoxDecoration(
+                    color: Colors.amber.withValues(alpha: 0.10),
+                    borderRadius: BorderRadius.circular(6),
+                  )
+                : null,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 2),
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        r.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: r.seat == client.mySeat
+                              ? Colors.amber
+                              : Colors.white,
+                        ),
+                      ),
+                    ),
+                    if (r.seat == client.mySeat)
+                      const Text(
+                        ' 我',
+                        style: TextStyle(fontSize: 10, color: Colors.amber),
+                      ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 2),
+                child: Text(
+                  r.won ? '胡' : '—',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: r.won ? const Color(0xFF66BB6A) : Colors.white38,
+                  ),
+                ),
+              ),
+              _numCell(_signed(r.kongDelta),
+                  color: r.kongDelta == 0 ? Colors.white54 : Colors.white),
+              _numCell(_signed(r.winDelta),
+                  color: r.winDelta == 0 ? Colors.white54 : Colors.white),
+              _numCell(
+                _signed(r.delta),
+                color: r.isGain
+                    ? const Color(0xFF81C784)
+                    : (r.isLoss ? const Color(0xFFE57373) : Colors.white54),
+              ),
+              _numCell('${r.gold}', color: Colors.white70),
+            ],
+          ),
       ],
+    );
+  }
+
+  Widget _exchangeBar() {
+    return Container(
+      width: double.infinity,
+      color: Colors.black.withValues(alpha: 0.72),
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 12),
+      child: Column(
+        children: [
+          Text(
+            '换三张：选择 3 张同花色的牌交换（已选 ${client.selectedCount}/3）',
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: Colors.amber,
+            ),
+          ),
+          const SizedBox(height: 8),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            onPressed:
+                client.selectedCount == 3 ? client.confirmExchange : null,
+            child: const Text(
+              '确认换三张',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
 
   Widget _dingQueBar() {
+    final done = client.myQue >= 0;
     Widget btn(String label, int suit) {
       final chosen = client.myQue == suit;
+      final color = Table3D.queColor(suit);
       return Expanded(
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 6),
           child: FilledButton(
             style: FilledButton.styleFrom(
-              backgroundColor: chosen ? Colors.orange : null,
-              padding: const EdgeInsets.symmetric(vertical: 12),
+              backgroundColor:
+                  chosen ? color : color.withValues(alpha: done ? 0.3 : 0.85),
+              padding: const EdgeInsets.symmetric(vertical: 18),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
             ),
-            onPressed:
-                client.myQue >= 0 ? null : () => client.chooseDingQue(suit),
-            child: Text('缺$label', style: const TextStyle(fontSize: 16)),
+            onPressed: done ? null : () => client.chooseDingQue(suit),
+            child: Text(
+              '缺$label',
+              style: const TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w800,
+                color: Colors.white,
+              ),
+            ),
           ),
         ),
       );
     }
 
-    return Column(
-      children: [
-        const Text('定缺：选一门不要的花色', style: TextStyle(fontSize: 15)),
-        const SizedBox(height: 6),
-        Row(children: [btn('万', 0), btn('筒', 1), btn('条', 2)]),
-        const SizedBox(height: 6),
-      ],
+    return Container(
+      width: double.infinity,
+      color: Colors.black.withValues(alpha: 0.72),
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 12),
+      child: Column(
+        children: [
+          Text(
+            done ? '已定缺 ${GameClient.queName(client.myQue)}，等待其他玩家…' : '请选择定缺花色（选一门不要的牌）',
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: Colors.amber,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(children: [btn('万', 0), btn('筒', 1), btn('条', 2)]),
+        ],
+      ),
     );
   }
 
 
   Widget _actionBar() {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 6,
-        children: [
-          if (client.canPung && !client.actionSelf)
-            FilledButton(
-              onPressed: () => client.action('pung'),
-              child: const Text('碰'),
-            ),
-          if (client.canMingKong && !client.actionSelf)
-            FilledButton(
-              onPressed: () => client.mingKong(),
-              child: const Text('直杠'),
-            ),
-          if (client.actionSelf && client.anKongOptions.isNotEmpty)
-            FilledButton(
-              onPressed: () => _confirmAnKong(client.anKongOptions.first),
-              child: Text('暗杠${client.anKongOptions.first.label}'),
-            ),
-          if (client.actionSelf && client.jiaKongOptions.isNotEmpty)
-            FilledButton(
-              onPressed: () => client.jiaKong(client.jiaKongOptions.first),
-              child: Text('补杠${client.jiaKongOptions.first.label}'),
-            ),
-          if (client.canWin)
-            FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
-              onPressed: () => client.action('win'),
-              child: Text(client.robKong
-                  ? '抢杠胡'
-                  : (client.actionSelf ? '自摸' : '胡')),
-            ),
-          OutlinedButton(
-            onPressed: () {
-              if (client.actionSelf) {
-                client.dismissActions();
-              } else {
-                client.passAction();
-              }
-            },
-            child: const Text('过'),
+    Widget big(String label, Color color, VoidCallback onTap) {
+      return FilledButton(
+        style: FilledButton.styleFrom(
+          backgroundColor: color,
+          foregroundColor: Colors.white,
+          padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 16),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
           ),
-        ],
+        ),
+        onPressed: onTap,
+        child: Text(
+          label,
+          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+        ),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      color: Colors.black.withValues(alpha: 0.72),
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 12),
+      child: Center(
+        child: Wrap(
+          spacing: 12,
+          runSpacing: 10,
+          alignment: WrapAlignment.center,
+          children: [
+            if (client.canPung && !client.actionSelf)
+              big('碰', const Color(0xFF2E7D32), () => client.action('pung')),
+            if (client.canMingKong && !client.actionSelf)
+              big('直杠', const Color(0xFFEF6C00), client.mingKong),
+            if (client.actionSelf && client.anKongOptions.isNotEmpty)
+              big('暗杠${client.anKongOptions.first.label}',
+                  const Color(0xFF6A1B9A),
+                  () => _confirmAnKong(client.anKongOptions.first)),
+            if (client.actionSelf && client.jiaKongOptions.isNotEmpty)
+              big('补杠${client.jiaKongOptions.first.label}',
+                  const Color(0xFF00838F),
+                  () => client.jiaKong(client.jiaKongOptions.first)),
+            if (client.canWin)
+              big(
+                client.robKong
+                    ? '抢杠胡'
+                    : (client.actionSelf ? '自摸' : '胡'),
+                const Color(0xFFC62828),
+                () => client.action('win'),
+              ),
+            // 「过」故意做成描边次要按钮：它和碰/杠/胡并排且同样是实心大按钮时，
+            // 很容易误点（点掉一次胡牌机会是不可逆的）。
+            OutlinedButton(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: Colors.white70,
+                side: const BorderSide(color: Colors.white30),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              onPressed: () {
+                if (client.actionSelf) {
+                  client.dismissActions();
+                } else {
+                  client.passAction();
+                }
+              },
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.close, size: 18),
+                  SizedBox(width: 4),
+                  Text(
+                    '过',
+                    style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
